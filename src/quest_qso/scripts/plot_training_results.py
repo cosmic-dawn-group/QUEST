@@ -185,5 +185,5 @@ if __name__ == "__main__":
 # on the server
 # for dd in $(echo */)
 # do
-#     ~/uvp/quest_qso/src/quest_qso/scripts/plot_training_results.py -j /hshome/bbe2364/data/quest_qso/SDSS_DR16Q/$dd/InfoSpecVAE
+#     ~/uvp/quest_qso/src/quest_qso/scripts/plot_training_results.py -j ~/data/quest_qso/SDSS_DR16Q/$dd/InfoSpecVAE
 # done

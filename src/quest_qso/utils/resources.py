@@ -222,7 +222,7 @@ def download_datasets_from_drive():
     output_fname = local_path / "datasets.zip"
 
     gdown.cached_download(
-        "https://drive.google.com/uc?id=1Pho53tK8Ve3IQQWwEaNMdavzkKqBiAKH",
+        "https://drive.google.com/uc?id=1HjEQTS7ppsPoX0ULB9nLws9BecCR6zTo",
         str(output_fname),
         hash=md5,
         postprocess=gdown.extractall,
@@ -237,7 +237,7 @@ def download_datasets_from_drive():
 def download_models_from_drive():
     # GP
     gdown.cached_download(
-        "https://drive.google.com/uc?id=1u-s7oASkP5naYJpLFjyfpndQ_BBEqdvP",
+        "https://drive.google.com/uc?id=1n-GhHoaFPPtZsfAwn8KhsokzG2466Kjl",
         str(PRE_TRAINED_MODELS_PATH / "GP" / "InfoSpecVAE" / "GP_model_params.zip"),
         hash="md5:f9f6e6a8084ba9f0fb377354f45187e5",
         postprocess=gdown.extractall,
@@ -245,7 +245,7 @@ def download_models_from_drive():
 
     # FOR
     gdown.cached_download(
-        "https://drive.google.com/uc?id=1FJDjJbxN3TRZTUGrmgJKasBrkaReuV5L",
+        "https://drive.google.com/uc?id=158hnzE3MtZkV0WYxK9reGu_ysdI_Nkw-",
         str(PRE_TRAINED_MODELS_PATH / "FOR" / "InfoSpecVAE" / "FOR_model_params.zip"),
         hash="md5:38ae7d0cd13ab92df3547cf2b29a3805",
         postprocess=gdown.extractall,
@@ -253,7 +253,7 @@ def download_models_from_drive():
 
     # FOB
     gdown.cached_download(
-        "https://drive.google.com/uc?id=1ct4egEKCGbP1EB-2skbTlMoSCMWThibB",
+        "https://drive.google.com/uc?id=1zQoHycgIetqy1_uPDXsGwyDkL_IaXBka",
         str(PRE_TRAINED_MODELS_PATH / "FOB" / "InfoSpecVAE" / "FOB_model_params.zip"),
         hash="md5:eb4ea9a5f7cf4a1c568645f2f001bfcb",
         postprocess=gdown.extractall,
@@ -267,7 +267,7 @@ def download_models_from_drive():
 
 def download_error_functions_from_drive():
     gdown.cached_download(
-        "https://drive.google.com/uc?id=1Fv7mEUerVK1u9EiRmOdfESGACtrRz2s3",
+        "https://drive.google.com/uc?id=1MFjqfegd2tui3Ualut-DPhxguSYNg0jr",
         str(RESOURCE_PATH / "data" / "error_functions.zip"),
         hash="md5:991dd3745665427a9d51af0f058d4a26",
         postprocess=gdown.extractall,

@@ -2,13 +2,13 @@
 import datetime
 import logging
 
-import astropy.units as units
 import numpy as np
 
 # misc utilities
 import pandas as pd
 import requests
 import torch
+from astropy import units
 from astropy.coordinates import SkyCoord
 from sklearn.mixture import GaussianMixture
 
@@ -35,14 +35,21 @@ logger = logging.getLogger(__name__)
 
 
 def generate_masks(
-    data, n_masks=3, mask_start_min=60, mask_width_min=40, mask_width_max=100, **kwargs
+    data,
+    n_masks=3,
+    mask_start_min=60,
+    mask_width_min=40,
+    mask_width_max=100,
+    rng=None,
+    **kwargs,
 ):
+    rng = np.random.default_rng(rng)
     masks = np.ones(shape=data.shape)
 
     for i in range(len(data)):
-        for _ in range(np.random.randint(1, n_masks)):
-            width = np.random.randint(mask_width_min, mask_width_max)
-            loc = np.random.randint(mask_start_min, len(data[0]) - width)
+        for _ in range(rng.integers(1, n_masks)):
+            width = rng.integers(mask_width_min, mask_width_max)
+            loc = rng.integers(mask_start_min, len(data[0]) - width)
             masks[i, loc : loc + width] = 0.0
 
     return torch.tensor(masks, **kwargs)
@@ -66,6 +73,7 @@ def prepare_input(
     flux_autofit=False,
     coverage_mask_flag=False,
     random_mask_flag=True,
+    rng=None,
 ):
     """
 
@@ -96,7 +104,7 @@ def prepare_input(
     # Apply the random mask, if requested
     # Note that the random mask is multiplied to both the output flux and the output mask!
     if random_mask_flag:
-        random_mask = generate_masks(flux, device=device, dtype=torch.float)
+        random_mask = generate_masks(flux, device=device, dtype=torch.float, rng=rng)
         output_flux *= random_mask
         output_ivar *= random_mask
         output_mask *= random_mask
@@ -127,16 +135,28 @@ def prepare_input(
 ## ========================================================================= ##
 
 
-def create_latent_space_gmm(model, data_loader, n_components=3, verbose=False):
+def create_latent_space_gmm(
+    model,
+    data_loader,
+    n_components=3,
+    verbose=False,
+    rng=None,
+):
+    rng = np.random.default_rng(rng)
+
     logger.info(
-        f"Fitting GMM on latent space posterios, using {n_components} components."
+        f"Fitting GMM on latent space posteriors, using {n_components} components."
     )
-    z = model.latent_space_posterior(data_loader)["z"]
+    z = model.latent_space_posterior(data_loader, random_mask_flag=False)["z"]
 
     percentiles = np.percentile(z, q=[1.0, 99.0], axis=0)
     cleaned_z = z[np.all((z < percentiles[1]) & (z > percentiles[0]), axis=1)]
 
-    gmm = GaussianMixture(n_components=n_components, verbose=verbose)
+    gmm = GaussianMixture(
+        n_components=n_components,
+        verbose=verbose,
+        random_state=int(rng.integers(2**32)),
+    )
     gmm.fit(cleaned_z)
 
     return gmm, z, cleaned_z
@@ -159,7 +179,7 @@ def is_number(s):
 
 
 def numpy_to_pandas(colnames, *args):
-    df = pd.DataFrame(np.hstack((args)), columns=colnames)
+    df = pd.DataFrame(np.hstack(args), columns=colnames)
     return df
 
 
@@ -386,7 +406,7 @@ def alt_almost_square(number):
 def truncate(f, n):
     # thank you random stranger: https://stackoverflow.com/a/783927
     """Truncates/pads a float f to n decimal places without rounding"""
-    s = "{}".format(f)
+    s = f"{f}"
     if "e" in s or "E" in s:
         return "{0:.{1}f}".format(f, n)
     i, p, d = s.partition(".")
@@ -533,7 +553,7 @@ def sample_from_2d_hist(np_hist, y_bins, n_samples=100000, rng=None):
 
     if rng is None:
         logger.info("No random number generator provided, using default.")
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(rng)
 
     hist_2d_norm = hist_2d / np.sum(hist_2d)
     flat_hist = hist_2d_norm.flatten()

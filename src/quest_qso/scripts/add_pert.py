@@ -60,7 +60,7 @@ def do_all(input_catalogue):
     for n, band in enumerate(["U", "G", "R", "I", "Z"]):
         # the output are in this order:
         # band_perturbed, band_err_perturbed, band_flux_perturbed, band_snr
-        perturbed_photometry[f"SDSS_{band}"] = gp.generate_perturbed_magnitudes(
+        perturbed_photometry[f"SDSS_{band}"] = gp.generate_perturbed_magnitudes_legacy(
             flux_np[:, n],
             error_function_sdss,
             f"SDSS_{band}",

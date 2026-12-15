@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# coding: utf-8
 import logging
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy as dc
@@ -19,9 +18,10 @@ from spectres import spectres
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-import quest_qso.photometry.igm_simqso as igm
-from quest_qso import DEFAULT_MAX_N_CPU as n_cpu
+import quest_qso.photometry.igm_simqso_v2 as igm
 from quest_qso import LOCAL_PATH as local_path
+from quest_qso.config import DEFAULT_MAX_N_CPU as n_cpu
+from quest_qso.error_function import compute_v2 as mlqsoc
 from quest_qso.models.info_vae import InfoSpecVAE
 from quest_qso.utils import deredden, load, utilities
 from quest_qso.utils.spec_dataset import SpecDataset
@@ -29,9 +29,6 @@ from quest_qso.utils.spec_dataset import SpecDataset
 logger = logging.getLogger(__name__)
 
 # TODO: This entire file is a mess, and needs to be cleaned up
-
-default_rng = np.random.default_rng(42)
-
 default_grid_params = {
     "M1450_range": [-27, -22],
     "redshift_range": [7, 9],
@@ -49,7 +46,7 @@ kms = utilities.kms
 ## ============================================================================= ##
 
 
-class SpectrumGrid(object):
+class SpectrumGrid:
     def __init__(
         self, M1450_range, redshift_range, n_M1450_bins, n_redshift_bins, n_per_bin
     ):
@@ -84,7 +81,9 @@ class SpectrumGrid(object):
 
     ## ========================================================================= ##
 
-    def uniform_sampling(self, rng=default_rng):
+    def uniform_sampling(self, rng=None):
+        rng = np.random.default_rng(rng)
+
         grid_data = {}
 
         for i, edges in enumerate(self.grid_edges):
@@ -106,7 +105,7 @@ class SpectrumGrid(object):
 
     ## ========================================================================= ##
 
-    def lf_sampling(self, lf=None, cosmology=None, sky_area=0, **kwargs):
+    def lf_sampling(self, lf=None, cosmology=None, sky_area=0, rng=None, **kwargs):
         """kwargs are passed to `lf.sample`
 
         :param lf: _description_
@@ -114,9 +113,15 @@ class SpectrumGrid(object):
         :param rng: _description_, defaults to default_rng
         :type rng: _type_, optional
         """
+        rng = np.random.default_rng(rng)
+
         grid_data = {}
         M1450_sample, redshift_sample = lf.sample_mcmc(
-            self.M1450_range, self.redshift_range, cosmology, sky_area, **kwargs
+            self.M1450_range,
+            self.redshift_range,
+            cosmology,
+            sky_area,
+            **kwargs,
         )
 
         # grid_data["i_id"] = np.arange(len(M1450_sample))
@@ -127,7 +132,7 @@ class SpectrumGrid(object):
 
     ## ========================================================================= ##
 
-    def hist2d_sampling(self, df, redshift_col_name, M_col_name):
+    def hist2d_sampling(self, df, redshift_col_name, M_col_name, rng=None):
         """Sample the grid using a 2D histogram of the provided dataframe.
         Bins and the number of object to sample are automatically determined
         based on the edges provided at init time and used to create an histogram
@@ -161,7 +166,9 @@ class SpectrumGrid(object):
         )
 
         # Actually does the sampling
-        sampled_z, sampled_M = utilities.sample_from_2d_hist(np_hist, self.M_edges, N)
+        sampled_z, sampled_M = utilities.sample_from_2d_hist(
+            np_hist, self.M_edges, N, rng=rng
+        )
 
         grid_data[self.grid_edge_names[0]] = sampled_M
         grid_data[self.grid_edge_names[1]] = sampled_z
@@ -170,25 +177,13 @@ class SpectrumGrid(object):
     ## ========================================================================= ##
 
     def __str__(self):
-        outstr = """Grid params:\n\tM1450: {}\n\tRedshift: {}\n\tn_1450 bins: {}\n\tn_redshift bins {}\n\tn per bin: {}""".format(
-            self.M1450_range,
-            self.redshift_range,
-            self.n_M1450_bins,
-            self.n_redshift_bins,
-            self.n_per_bin,
-        )
+        outstr = f"""Grid params:\n\tM1450: {self.M1450_range}\n\tRedshift: {self.redshift_range}\n\tn_1450 bins: {self.n_M1450_bins}\n\tn_redshift bins {self.n_redshift_bins}\n\tn per bin: {self.n_per_bin}"""
         return outstr
 
     ## ========================================================================= ##
 
     def __repr__(self):
-        outstr = """Grid params:\n\tM1450: {}\n\tRedshift: {}\n\tn_1450 bins: {}\n\tn_redshift bins {}\n\tn per bin: {}""".format(
-            self.M1450_range,
-            self.redshift_range,
-            self.n_M1450_bins,
-            self.n_redshift_bins,
-            self.n_per_bin,
-        )
+        outstr = f"""Grid params:\n\tM1450: {self.M1450_range}\n\tRedshift: {self.redshift_range}\n\tn_1450 bins: {self.n_M1450_bins}\n\tn_redshift bins {self.n_redshift_bins}\n\tn per bin: {self.n_per_bin}"""
         return outstr
 
 
@@ -259,6 +254,8 @@ def get_common_dispersion(filters, dv=140 * kms):
 
 
 ## ============================================================================= ##
+## ============================================================================= ##
+## ============================================================================= ##
 
 
 def resample_single(new_disp_value, current_disp_value_rest, redshift, spectrum):
@@ -270,9 +267,100 @@ def resample_single(new_disp_value, current_disp_value_rest, redshift, spectrum)
         # TODO: Should I fill with zeros, or better to fill with nans?
         # In principle zeros should be fine, as it will be on the very blue
         # and the IGM likely eats everything over there
-        fill=0.0,  #
+        fill=0.0,
         verbose=False,
     )
+
+
+## ============================================================================= ##
+
+
+def _bin_edges(wavs):
+    # same bin edges as spectres.make_bins (midpoints, half-width at the ends)
+    edges = np.empty(wavs.shape[0] + 1)
+    edges[0] = wavs[0] - (wavs[1] - wavs[0]) / 2
+    edges[-1] = wavs[-1] + (wavs[-1] - wavs[-2]) / 2
+    edges[1:-1] = (wavs[1:] + wavs[:-1]) / 2
+    return edges
+
+
+## ============================================================================= ##
+
+
+def resample_vectorised(
+    new_disp_value,
+    current_disp_value_rest,
+    redshifts,
+    spectra,
+    fill=0.0,
+    chunk_size=2000,
+    progress=True,
+):
+    # Vectorised equivalent of resample_single applied to every spectrum
+    #  (spectres, flux-conserving, `fill` where a new bin is not fully covered).
+    # The rest-frame input grid is the same for all spectra, so each spectrum
+    #  is integrated once on it (cumulative integral, linear between the old
+    #  bin edges) and the integral is differenced at the new bin edges moved to
+    #  the rest frame: new flux = delta(integral) / delta(rest-frame edge), which
+    #  is what spectres gives for the observed-frame grid (it does not rescale
+    #  the flux density by 1 + z either).
+    # A new bin that overlaps a NaN pixel is NaN, as in spectres.
+    # progress=False hides the progress bar (graft_lusso_15 calls this per chunk).
+    new_edges = _bin_edges(np.asarray(new_disp_value, dtype=float))
+    old_edges = _bin_edges(np.asarray(current_disp_value_rest, dtype=float))
+    old_widths = np.diff(old_edges)
+    n_old = old_widths.shape[0]
+    redshifts = np.asarray(redshifts, dtype=float)
+    spectra = getattr(spectra, "value", spectra)
+
+    out = np.empty((spectra.shape[0], new_edges.shape[0] - 1))
+    for lo in tqdm(
+        range(0, spectra.shape[0], chunk_size),
+        total=(spectra.shape[0] + chunk_size - 1) // chunk_size,
+        desc="Resampling spectra",
+        disable=not progress,
+    ):
+        hi = min(lo + chunk_size, spectra.shape[0])
+        flux = np.asarray(spectra[lo:hi], dtype=float)
+        nan = np.isnan(flux)
+        flux = np.where(nan, 0.0, flux)
+
+        # cumulative integral at the old edges, and number of NaN pixels
+        cum = np.zeros((hi - lo, n_old + 1))
+        np.cumsum(flux * old_widths, axis=1, out=cum[:, 1:])
+        cum_nan = np.zeros((hi - lo, n_old + 1), dtype=np.int64)
+        np.cumsum(nan, axis=1, out=cum_nan[:, 1:])
+
+        # new edges in the rest frame of each object
+        q = new_edges[None, :] / (1 + redshifts[lo:hi, None])
+        # old bin containing each edge (clipped; out-of-range bins are filled)
+        k = np.clip(np.searchsorted(old_edges, q, side="right") - 1, 0, n_old - 1)
+        cum_q = np.take_along_axis(cum, k, axis=1) + np.take_along_axis(
+            flux, k, axis=1
+        ) * (q - old_edges[k])
+        res = np.diff(cum_q, axis=1) / np.diff(q, axis=1)
+
+        # NaN if any old bin overlapped by the new bin is NaN (spectres: start
+        #  is the bin containing the left edge, stop the last bin whose left
+        #  edge is below the right edge)
+        start = k[:, :-1]
+        stop = np.clip(
+            np.searchsorted(old_edges, q[:, 1:], side="left") - 1, 0, n_old - 1
+        )
+        has_nan = (
+            np.take_along_axis(cum_nan, stop + 1, axis=1)
+            - np.take_along_axis(cum_nan, start, axis=1)
+        ) > 0
+        res[has_nan] = np.nan
+
+        outside = (q[:, :-1] < old_edges[0]) | (q[:, 1:] > old_edges[-1])
+        res[outside] = fill
+        out[lo:hi] = res
+
+    return out
+
+
+## ============================================================================= ##
 
 
 def resample_on_wavelength_grid(
@@ -281,11 +369,26 @@ def resample_on_wavelength_grid(
     redshifts,
     spectra,
     new_rest_frame_dispersion=None,
+    method="vectorised",
 ):
+    print(f"[INFO] Resampling spectra using the {method} method.")
+    # method="vectorised" (default) gives the same result as the per-spectrum
+    #  spectres loop ("spectres") to floating-point precision, much faster
     if new_rest_frame_dispersion is None:
         new_dispersion = get_common_dispersion(filters)
     else:
         new_dispersion = new_rest_frame_dispersion
+
+    if method == "vectorised":
+        resampled_spectra = resample_vectorised(
+            new_dispersion.value,
+            current_rest_frame_dispersion.value,
+            redshifts,
+            spectra,
+        )
+        return resampled_spectra, new_dispersion
+    if method != "spectres":
+        raise ValueError(f"Unknown method {method!r}: use 'vectorised' or 'spectres'.")
 
     with ProcessPoolExecutor(max_workers=n_cpu) as executor:
         # I am not really interested in the order, but given it can be preserved without too much effort, I'll
@@ -307,7 +410,9 @@ def resample_on_wavelength_grid(
             idx = tasks[future]  # Get the original index of the task
             try:
                 resample_result = future.result()  # Get the result
-            except Exception as exc:
+            except (KeyboardInterrupt, SystemExit) as e:
+                raise e
+            except BaseException as exc:
                 logger.error(f"Spectrum at index {idx} generated an exception: {exc}")
             else:
                 results[idx] = resample_result  # Store result in correct position
@@ -331,16 +436,17 @@ def compute_scale_factor(
         np.nanmedian(
             i[(dispersion > ref_wave - delta) & (dispersion < ref_wave + delta)]
         )
-        for i in spectra
+        for i in tqdm(spectra, total=spectra.shape[0], desc="Computing scale factors")
     ]  # again, no way out of this
-    return None
 
 
 ## ============================================================================= ##
 
 
 def scale_VAE_spectra(
-    spectra, scale, units=units.erg / (units.AA * units.cm**2 * units.s)
+    spectra,
+    scale,
+    units=units.erg / (units.AA * units.cm**2 * units.s),
 ):
     return spectra * scale.to_numpy().reshape(-1, 1) * units
 
@@ -374,6 +480,11 @@ def compute_apply_IGM_simqso(
     n_div=100,
     forest_model=igm.DYhiz_model,
 ):
+    raise DeprecationWarning(
+        "compute_apply_IGM_simqso is deprecated. Use quest_qso.photometry"
+        ".igm_simqso_v2.compute_apply_IGM_simqso_v2 instead."
+    )
+
     # Applies the IGM chunk by chunk to speed up the computation,
     #  array become large, so memory concerns are significant in this case
     # construct the wavelength based on the dispersion itself
@@ -470,9 +581,163 @@ def compute_apply_IGM_simqso(
 
 
 ## ============================================================================= ##
+## ============================================================================= ##
+## ============================================================================= ##
 
 
-def graft_lusso_15(spectra, dispersion):
+def graft_lusso_15(spectra, dispersion, chunk_size=2000, fast_path=True):
+    """Graft the Lusso+15 template blueward of 1000 A (sigmoid of 2.5 A width).
+
+    Same result as graft_lusso_15_loop (the original), vectorised over spectra:
+    the template is scaled to each spectrum's integral over 980-1020 A, the
+    patched spectrum lives on the template grid below 980 A plus `dispersion`
+    above, and is resampled (flux-conserving, resample_vectorised, as spectres)
+    on a regular log grid, in chunks written straight into the output.
+
+    fast_path=False always resamples in full (as the original). With the fast
+    path, NaN pixels stay single pixels: the full resampling also turns the
+    neighbouring bin to NaN through a ~1e-12 rounding overlap.
+    """
+    wave_lusso, flux_lusso, _ = utilities.load_lusso_15()
+
+    # template on the pixel scale of the spectra, extended to its blue end
+    current_dv = (
+        -1 * np.diff(np.log(dispersion / (1215.67 * units.AA)) * const.c.to(kms))[0]
+    )
+    new_wave_lusso = np.concatenate(
+        (
+            utilities.gen_wave_grid(
+                dispersion[0], wave_lusso[0], dv=current_dv, extend_right=False
+            )[:0:-1],
+            dispersion,
+        )
+    )
+    new_flux_lusso = spectres(
+        new_wave_lusso.value,
+        wave_lusso.value,
+        flux_lusso,
+        fill=np.nanmedian(flux_lusso),
+        verbose=False,
+    )
+    new_flux_lusso = np.asarray(getattr(new_flux_lusso, "value", new_flux_lusso))
+
+    # hardcoded parameters [A]
+    left_cut, right_cut = 980.0, 1020.0
+    sigmoid_wave_cut, sigmoid_wave_width = 1000.0, 2.5
+
+    disp = dispersion.to_value(units.AA)
+    wave_l = new_wave_lusso.to_value(units.AA)
+    inds = np.where((disp > left_cut) & (disp < right_cut))[0]
+    inds_lusso = np.where((wave_l > left_cut) & (wave_l < right_cut))[0]
+    left = wave_l < left_cut
+    right = disp > right_cut
+
+    # scaling of the template, #1
+    average_flux_lusso = trapezoid(new_flux_lusso[inds_lusso], wave_l[inds_lusso])
+
+    old_dispersion = np.concatenate((wave_l[left], disp[inds], disp[right]))
+    new_dispersion = utilities.gen_wave_grid(
+        old_dispersion[0] * units.AA,
+        old_dispersion[-1] * units.AA,
+        dv=current_dv * -1,
+    )
+
+    sigmoid = expit((disp[inds] - sigmoid_wave_cut) / sigmoid_wave_width)
+    lusso_left = new_flux_lusso[left]
+    lusso_mid = new_flux_lusso[inds_lusso] * (1.0 - sigmoid)
+    n_left, n_mid = lusso_left.size, inds.size
+
+    # For a log-uniform `dispersion` (the VAE grid) every patched pixel is an
+    #  output pixel up to rounding; output pixels can be missing (the pixel at
+    #  exactly 980 A is in neither part) or extra (end point of gen_wave_grid).
+    #  Where an output bin and both its neighbours match patched pixels, the
+    #  resampling is the identity: copy. The other bins (around a missing
+    #  pixel, at the ends) are resampled. Any other grid is resampled in full.
+    nd = new_dispersion.value
+    plan = _graft_copy_plan(nd, old_dispersion) if fast_path else None
+
+    out = np.empty((spectra.shape[0], new_dispersion.shape[0]))
+    zeros = np.zeros(chunk_size)
+    for lo in tqdm(
+        range(0, spectra.shape[0], chunk_size),
+        total=(spectra.shape[0] + chunk_size - 1) // chunk_size,
+        desc="Grafting Lusso+15 to the VAE spectra...",
+    ):
+        hi = min(lo + chunk_size, spectra.shape[0])
+        sp = np.asarray(spectra[lo:hi], dtype=float)
+        # scaling, #2: template * (integral of the spectrum / of the template)
+        scale = trapezoid(sp[:, inds], disp[inds], axis=1) / average_flux_lusso
+        grafted = np.empty((hi - lo, old_dispersion.size))
+        grafted[:, :n_left] = scale[:, None] * lusso_left
+        grafted[:, n_left : n_left + n_mid] = (
+            scale[:, None] * lusso_mid + sp[:, inds] * sigmoid
+        )
+        grafted[:, n_left + n_mid :] = sp[:, right]
+        if plan is None:
+            out[lo:hi] = resample_vectorised(
+                nd,
+                old_dispersion,
+                zeros[: hi - lo],
+                grafted,
+                fill=0.0,
+                progress=False,
+            )
+            continue
+        copy_new, copy_old, blocks = plan
+        out[lo:hi, copy_new] = grafted[:, copy_old]
+        for a, b, s0, s1, o0, o1 in blocks:
+            res = resample_vectorised(
+                nd[s0:s1],
+                old_dispersion[o0:o1],
+                zeros[: hi - lo],
+                grafted[:, o0:o1],
+                fill=0.0,
+                progress=False,
+            )
+            out[lo:hi, a : b + 1] = res[:, a - s0 : b + 1 - s0]
+
+    return out, new_dispersion
+
+
+def _graft_copy_plan(new, old, rtol=1e-10):
+    """Copy/resample plan for graft_lusso_15 (None: resample everything).
+
+    Returns (copy_new, copy_old, blocks): output pixels copy_new are
+    old pixels copy_old; each block (a, b, s0, s1, o0, o1) resamples output
+    bins a..b using new[s0:s1] (one padding bin each side, so the bin edges
+    are midpoints as in the full grid) and old[o0:o1] (two extra old pixels
+    each side, so no edge of the window is used).
+    """
+    n, m = new.size, old.size
+    pos = np.clip(np.searchsorted(new, old * (1 - rtol)), 0, n - 1)
+    if not (np.allclose(new[pos], old, rtol=rtol, atol=0) and np.all(np.diff(pos) > 0)):
+        return None
+    old_of_new = np.full(n, -1)
+    old_of_new[pos] = np.arange(m)
+    # copy where the bin and both neighbours map to consecutive old pixels
+    c = old_of_new
+    ok = np.zeros(n, dtype=bool)
+    ok[1:-1] = (
+        (c[1:-1] > 0)
+        & (c[1:-1] < m - 1)
+        & (c[:-2] == c[1:-1] - 1)
+        & (c[2:] == c[1:-1] + 1)
+    )
+    bad = np.flatnonzero(~ok)
+    blocks = []
+    for blk in np.split(bad, np.flatnonzero(np.diff(bad) > 1) + 1):
+        a, b = int(blk[0]), int(blk[-1])
+        s0, s1 = max(a - 1, 0), min(b + 2, n)
+        o0 = 0 if s0 == 0 else max(np.searchsorted(old, new[s0]) - 3, 0)
+        o1 = m if s1 == n else min(np.searchsorted(old, new[s1 - 1]) + 3, m)
+        blocks.append((a, b, s0, s1, int(o0), int(o1)))
+    return np.flatnonzero(ok), c[ok], blocks
+
+
+## ============================================================================= ##
+
+
+def graft_lusso_15_loop(spectra, dispersion):
     # this could most likely be faster, so be it
     # input
     wave_lusso, flux_lusso, _ = utilities.load_lusso_15()
@@ -535,7 +800,11 @@ def graft_lusso_15(spectra, dispersion):
 
     # grafted spectra
     out = np.empty((spectra.shape[0], new_dispersion.shape[0]))
-    for n, sp in tqdm(enumerate(spectra)):
+    for n, sp in tqdm(
+        enumerate(spectra),
+        total=spectra.shape[0],
+        desc="Grafting the Lusso+15 template to the spectra...",
+    ):
         # scalign factor, #2
         average_flux_sp = trapezoid(sp[inds], dispersion[inds])
 
@@ -563,6 +832,9 @@ def graft_lusso_15(spectra, dispersion):
         # TODO: Fix this properly
         out[n] = np.concatenate((flux_left, flux_mid, flux_right, [0]))
 
+    print(
+        "[INFO] Resampling after grafting, this might take a while, especially for large spectra arrays."
+    )
     return spectres(
         new_dispersion.value,
         old_dispersion.value,
@@ -583,7 +855,11 @@ def sample_from_VAE(
     graft_lusso_template=True,
     torch_device=utilities.set_device(),
     gmm_n_components=3,
+    rng=None,
 ):
+    rng = np.random.default_rng(rng)
+    torch.manual_seed(int(rng.integers(2**63)))
+
     # Set up the paths
     # TODO: Fix this loading function, it is a mess
     training_set_dir = Path(local_path / "SDSS_DR16Q")
@@ -608,14 +884,18 @@ def sample_from_VAE(
 
     logger.info("Loading model.")
     batch_size = 128  # does not really matter
-    model, save_dir, model_fname, train_model, timestamp = load.load_model(
+    model, _, _, _, _ = load.load_model(
         model_type=InfoSpecVAE,
         root_dir=training_set_dir,
         dispersion=dataset.dispersion,
         parameters=model_params,
         device=utilities.set_device(),
     )
-    data_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+    data_loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+    )
 
     # and set the model to evaluation mode - needs to stay like this for the
     #  entire time anyway
@@ -631,6 +911,7 @@ def sample_from_VAE(
             model,
             data_loader,
             n_components=gmm_n_components,
+            rng=rng,
         )
 
         logger.debug("Sampling spectra from model.")
@@ -652,7 +933,9 @@ def sample_from_VAE(
 ## ============================================================================= ##
 
 
-def generate_grid(params: dict = default_grid_params) -> SpectrumGrid:
+def generate_grid(params: dict = default_grid_params, rng=None) -> SpectrumGrid:
+    rng = np.random.default_rng(rng)
+
     M1450_range = params["M1450_range"]
     redshift_range = params["redshift_range"]
 
@@ -661,19 +944,23 @@ def generate_grid(params: dict = default_grid_params) -> SpectrumGrid:
     n_per_bin = params["n_per_bin"]
 
     grid = SpectrumGrid(
-        M1450_range, redshift_range, n_M1450_bins, n_redshift_bins, n_per_bin
+        M1450_range,
+        redshift_range,
+        n_M1450_bins,
+        n_redshift_bins,
+        n_per_bin,
     )
 
     # sample the grid
     if params["sample"] == "uniform":
         logger.info("Sampling grid uniformly.")
-        grid.uniform_sampling()
+        grid.uniform_sampling(rng=rng)
     elif params["sample"] == "hist2d":
         logger.info("Sampling grid using 2D histogram.")
-        grid.hist2d_sampling(**params["hist2d_sampling_params"])
+        grid.hist2d_sampling(**params["hist2d_sampling_params"], rng=rng)
     elif params["sample"] == "lf":
         logger.info("Sampling grid using luminosity function.")
-        grid.lf_sampling(**params["lf_sampling_params"])
+        grid.lf_sampling(**params["lf_sampling_params"], rng=rng)
     else:
         logger.error("Invalid sampling method. Valid options are {'lf', 'uniform'}")
         raise NotImplementedError
@@ -689,17 +976,30 @@ def redden_sampled_spectra(
     reddening_model,
     r_v,
     b_bounds,
-    rng=default_rng,
     dust_map_path=local_path / "dust_maps",
+    rng=None,
 ):
+    # initialise rng if needed
+    rng = np.random.default_rng(rng)
+
     # dispersion is a common array, equivalent to the Euclid filters
     n_spec = spectra.shape[0]
 
+    # only use extragalactic latitudes for the random coordinates
     b_bounds = b_bounds.to(units.deg).value
 
     # assign random coordinates to each object, not too close to the galactic plane
-    l = rng.uniform(0.0, 360.0, size=n_spec) * units.deg  # noqa: E741
-    b = utilities.limited_uniform(-90, 90, b_bounds, rng, size=n_spec) * units.deg
+    l = rng.uniform(0.0, 360.0, size=n_spec) * units.deg
+    b = (
+        utilities.limited_uniform(
+            -90,
+            90,
+            b_bounds,
+            rng=rng,
+            size=n_spec,
+        )
+        * units.deg
+    )
 
     # make coordindates for dust de-reddening
     sky_coords = SkyCoord(
@@ -715,6 +1015,8 @@ def redden_sampled_spectra(
     #  and is not included in the CSFD map
     logger.info("Computing reddening values...")
     a_v = csfd(sky_coords).astype(float) * r_v * 0.86
+
+    logger.info("Computing reddening curve...")
     a_lambda = reddening_model(
         dispersion * np.ones(a_v.shape[0])[..., None],
         r_v=r_v,
@@ -724,7 +1026,7 @@ def redden_sampled_spectra(
     ne.redden(a_lambda, spectra, inplace=True)
     logger.info("Reddening completed.")
 
-    return spectra
+    return spectra, l, b, a_v
 
 
 ## ============================================================================= ##
@@ -734,7 +1036,7 @@ def generate_photometry_from_VAE(
     cosmology,
     filters,
     grid_params=default_grid_params,
-    igm="simqso",
+    igm_mode="simqso",
     dataset=None,
     graft_lusso_template=True,
     torch_device=None,
@@ -742,6 +1044,8 @@ def generate_photometry_from_VAE(
     reddening_model=ne.Go23,
     r_v=3.1,
 ):
+    raise DeprecationWarning("This function is deprecated, use the script version!")
+
     # Sample redshift and M1450 absolute magnitudes
     # For now this is a uniform redshift luminosity (M1450) distribution
     # Set up the quasar grid
@@ -783,12 +1087,12 @@ def generate_photometry_from_VAE(
         )
 
     # Compute IGM contribution
-    if igm == "zero":
+    if igm_mode == "zero":
         resampled_spectra_applied_IGM = compute_apply_IGM_zero(
             new_dispersion, grid, resampled_spectra
         )
-    elif igm == "simqso":
-        resampled_spectra_applied_IGM = compute_apply_IGM_simqso(
+    elif igm_mode == "simqso":
+        resampled_spectra_applied_IGM = igm.compute_apply_IGM_simqso_v2(
             new_dispersion, grid, resampled_spectra
         )
     else:
@@ -822,7 +1126,10 @@ def AB_to_flux(mag, flag=None):
 ## ============================================================================= ##
 
 
-def flux_to_AB(flux, flag=None):
+@units.quantity_input
+def flux_to_AB(flux: units.Jansky, flag=None):
+    flux = flux.to(units.Jansky)
+
     # requires flux in Jy!
     flux_copy = dc(flux)
 
@@ -832,10 +1139,10 @@ def flux_to_AB(flux, flag=None):
         )
     elif np.any(flux <= 0) and flag:
         flux_copy[flux_copy <= 0] = np.nan
-        mags = -2.5 * np.log10(flux_copy / (3631 * units.Jansky))
-        mags[np.isnan(mags)] = flag
+        mags = flux_copy.to(units.ABmag)
+        mags[np.isnan(mags)] = flag * mags.unit
     else:
-        mags = -2.5 * np.log10(flux_copy / (3631 * units.Jansky))
+        mags = flux_copy.to(units.ABmag)
 
     return mags
 
@@ -845,61 +1152,36 @@ def flux_to_AB(flux, flag=None):
 
 @units.quantity_input
 def sample_error(
-    flux: units.Jansky,
-    error_function: units.Jansky,
-    band_name,
-    rng=default_rng,
+    flux_values: units.Jansky,
+    error_function_instance: mlqsoc.ErrorFunction,
+    band_name: str,
+    rng=None,
 ) -> units.Jansky:
-    if not (flux.unit.is_equivalent, error_function.unit):
+
+    flux_values_units = flux_values.unit
+    error_function_units = units.Unit(error_function_instance.get_unit(band_name))
+
+    if not flux_values.unit.is_equivalent(error_function_units):
         logger.warning(
             "Flux and error function have to be in the equivalent units! Aborting."
         )
         return None
 
-    # convert the error function to the flux units
+    # convert the flux to the error function units
     # local variable, no need to convert back
-    error_function = error_function.to(flux.unit)
+    flux_value_in_err_fun_unit = flux_values.to(error_function_units).value
 
-    mu = np.interp(
-        flux.value,
-        error_function[band_name + "_flux_grid"].value,
-        error_function[band_name + "_mu"].value,
-        left=error_function[band_name + "_mu"].value[0],
-        right=error_function[band_name + "_mu"].value[-1],
-    )
-    sigma = np.interp(
-        flux.value,
-        error_function[band_name + "_flux_grid"].value,
-        error_function[band_name + "_sigma"].value,
-        left=error_function[band_name + "_sigma"].value[0],
-        right=error_function[band_name + "_sigma"].value[-1],
+    out_sigma = (
+        error_function_instance.sample(
+            flux_cname=band_name,
+            x_val=flux_value_in_err_fun_unit,
+            n_samples_for_x_val=1,
+            rng=rng,
+        )
+        * error_function_units
     )
 
-    if np.any(sigma <= 0):
-        logger.warning(
-            f"{np.sum(sigma <= 0)}/{len(sigma)} sampled errors are negative."
-        )
-        raise ValueError(
-            "Negative errors - This should never happen! Please open an issue."
-        )
-
-    # sampled errors cannot and should not be negative!
-    # enforce that by resampling until positive - might be slow!
-    out_sigma = rng.normal(loc=mu, scale=sigma)
-
-    iter_ = 0
-    while (out_sigma <= 0).any():
-        if iter_ % 1000 == 0 and iter_ > 0:
-            logger.warning(
-                f"Still {np.sum(out_sigma <= 0)}/{len(out_sigma)} "
-                f"sigmas below 0 after {iter_} iterations."
-            )
-        out_sigma[out_sigma <= 0] = rng.normal(
-            loc=mu[out_sigma <= 0],
-            scale=sigma[out_sigma <= 0],
-        )
-
-    return out_sigma * flux.unit
+    return out_sigma.to(flux_values_units)
 
 
 ## ============================================================================= ##
@@ -907,46 +1189,57 @@ def sample_error(
 
 @units.quantity_input
 def perturb_photometry(
-    flux: units.Jansky,
-    sampled_error: units.Jansky,
-    rng=default_rng,
-    error_func=None,
+    flux_values: units.Jansky,
+    sampled_errors: units.Jansky,
     band_name=None,
-) -> units.Jansky:
+    clip_via_error_func=False,
+    error_function_instance=None,
+    rng=None,
+):
+    rng = np.random.default_rng(rng)
+
     # is this the best way to go about this?
     # in principle I could have negative values, those would just be failure
     # in the extraction, so as a first approximation this would work fine?
     # Note the units! Has to match the error function!
     # Probably only an issue for VIS, maybe Y?
-    if not (flux.unit.is_equivalent, sampled_error.unit):
-        raise ValueError(
-            "Flux and error function have to be in the equivalent units! Aborting."
-        )
+    out_flux_units = units.Jansky
 
-    # convert the error function to the flux units
-    # local variable, no need to convert back
-    sampled_error = sampled_error.to(flux.unit)
-    out_flux = rng.normal(loc=flux.value, scale=sampled_error.value) * flux.unit
+    flux_values = flux_values.to(out_flux_units).value
+    sampled_errors = sampled_errors.to(out_flux_units).value
+
+    # At this point everything is in Jansky, so we can use use the values
+    out_flux = rng.normal(loc=flux_values, scale=sampled_errors)
 
     # out flux can go bananas here, which is not really ideal...
     # use the error function to clip extrema and keep things under control
-    if (error_func is None and band_name is not None) or (
-        error_func is not None and band_name is None
-    ):
-        raise ValueError(
-            "Both `clip` and `name` have to be provided to clip the perturbed photometry."
-        )
-
     # the idea is that we are below the minimum "{name}_flux_grid" / 10, then we re-draw another
     #  example before continuing
     # Still make sure that things are consistent and do not fail
-    if error_func is not None and band_name is not None:
+    # Also, this clipping should NOT be applied to VIS, as the noise can very well go negative and the
+    #  error function does not reflect that
+    if not clip_via_error_func:
+        pass
+    elif (
+        clip_via_error_func
+        and error_function_instance is not None
+        and band_name is not None
+    ):
+        if "VIS" in band_name or "Z" in band_name:
+            logger.warning(
+                f"Band {band_name} is likely to have negative fluxes for high-z objects, "
+                "double check the output and your code!"
+            )
+
         # For now I do not really care about upper limits - if problems arise
         #  this is the first thing to have a look at
-        min_flux = error_func[band_name + "_flux_grid"][0] / 10.0
-        iter_, cond_ = 0, np.abs(out_flux < min_flux)
+        error_function_units = units.Unit(error_function_instance.get_unit(band_name))
 
-        while (cond_).any():
+        min_flux = error_function_instance.get_min_flux(band_name) / 10
+        min_flux = (min_flux * error_function_units).to(out_flux_units).value
+
+        iter_, cond_ = 0, np.abs(out_flux) < min_flux
+        while cond_.any():
             if iter_ % 1000 == 0 and iter_ > 0:
                 logger.warning(
                     f"Still {np.sum(cond_)}/{len(out_flux)} "
@@ -956,17 +1249,18 @@ def perturb_photometry(
                 out_flux[cond_] = min_flux
                 return out_flux
 
-            out_flux[cond_] = (
-                rng.normal(
-                    loc=flux.value[cond_],
-                    scale=sampled_error.value[cond_],
-                )
-                * flux.unit
+            out_flux[cond_] = rng.normal(
+                loc=flux_values[cond_],
+                scale=sampled_errors[cond_],
             )
             iter_ += 1
-            cond_ = np.abs(out_flux < min_flux)
+            cond_ = np.abs(out_flux) < min_flux
+    else:
+        raise ValueError(
+            "Both `clip` and `name` have to be provided to clip the perturbed photometry."
+        )
 
-    return out_flux
+    return out_flux * out_flux_units
 
 
 ## ============================================================================= ##
@@ -974,26 +1268,29 @@ def perturb_photometry(
 
 @units.quantity_input
 def generate_perturbed_magnitudes(
-    flux: units.Jansky,
-    error_function: units.Jansky,
-    band_name,
-    rng=default_rng,
+    flux_values: units.Jansky,
+    error_function_instance: mlqsoc.ErrorFunction,
+    band_name: str,
     flag=None,
     clip_via_error_func=False,
+    rng=None,
 ):
+    rng = np.random.default_rng(rng)
+
     sampled_errors = sample_error(
-        flux,
-        error_function,
-        band_name,
+        flux_values,
+        error_function_instance=error_function_instance,
+        band_name=band_name,
         rng=rng,
     ).to(units.Jansky)
 
     perturbed_flux = perturb_photometry(
-        flux,
+        flux_values,
         sampled_errors,
+        band_name=band_name,
         rng=rng,
-        error_func=error_function if clip_via_error_func else None,
-        band_name=band_name if clip_via_error_func else None,
+        error_function_instance=error_function_instance,
+        clip_via_error_func=clip_via_error_func,
     ).to(units.Jansky)
 
     return (
@@ -1032,3 +1329,126 @@ def get_AB_mag_error(flux: units.Jansky, flux_err: units.Jansky) -> units.Jansky
 ## ============================================================================= ##
 ## ================================  Deprecated  =============================== ##
 ## ============================================================================= ##
+
+
+@units.quantity_input
+def generate_perturbed_magnitudes_legacy(
+    flux: units.Jansky,
+    error_function: units.Jansky,
+    band_name,
+    rng=None,
+    flag=None,
+    clip_via_error_func=False,
+):
+    rng = np.random.default_rng(rng)
+
+    sampled_errors = _sample_error_legacy(
+        flux,
+        error_function,
+        band_name,
+        rng=rng,
+    ).to(units.Jansky)
+
+    perturbed_flux = _perturb_photometry_legacy(
+        flux,
+        sampled_errors,
+        rng=rng,
+        error_func=error_function if clip_via_error_func else None,
+        band_name=band_name if clip_via_error_func else None,
+    ).to(units.Jansky)
+
+    return (
+        flux_to_AB(perturbed_flux, flag=flag),
+        get_AB_mag_error(perturbed_flux, sampled_errors),
+        perturbed_flux,
+        perturbed_flux / sampled_errors,
+    )
+
+
+# Recarray-based helpers used by generate_perturbed_magnitudes_legacy (the
+#  published SDSS route: error functions as `<band>_flux_grid/_mu/_sigma` columns).
+
+
+@units.quantity_input
+def _sample_error_legacy(
+    flux: units.Jansky,
+    error_function: units.Jansky,
+    band_name,
+    rng=None,
+) -> units.Jansky:
+    rng = np.random.default_rng(rng)
+    if not flux.unit.is_equivalent(error_function.unit):
+        raise ValueError("Flux and error function have to be in equivalent units.")
+
+    error_function = error_function.to(flux.unit)
+    grid = error_function[band_name + "_flux_grid"].value
+    mu_tab = error_function[band_name + "_mu"].value
+    sigma_tab = error_function[band_name + "_sigma"].value
+
+    mu = np.interp(flux.value, grid, mu_tab, left=mu_tab[0], right=mu_tab[-1])
+    sigma = np.interp(
+        flux.value, grid, sigma_tab, left=sigma_tab[0], right=sigma_tab[-1]
+    )
+
+    if np.any(sigma <= 0):
+        logger.warning(f"{np.sum(sigma <= 0)}/{len(sigma)} sampled errors are negative.")
+        raise ValueError(
+            "Negative errors - This should never happen! Please open an issue."
+        )
+
+    # sampled errors cannot be negative: redraw until positive
+    out_sigma = rng.normal(loc=mu, scale=sigma)
+    iter_ = 0
+    while (out_sigma <= 0).any():
+        if iter_ % 1000 == 0 and iter_ > 0:
+            logger.warning(
+                f"Still {np.sum(out_sigma <= 0)}/{len(out_sigma)} "
+                f"sigmas below 0 after {iter_} iterations."
+            )
+        bad = out_sigma <= 0
+        out_sigma[bad] = rng.normal(loc=mu[bad], scale=sigma[bad])
+        iter_ += 1
+
+    return out_sigma * flux.unit
+
+
+@units.quantity_input
+def _perturb_photometry_legacy(
+    flux: units.Jansky,
+    sampled_error: units.Jansky,
+    rng=None,
+    error_func=None,
+    band_name=None,
+) -> units.Jansky:
+    rng = np.random.default_rng(rng)
+    if not flux.unit.is_equivalent(sampled_error.unit):
+        raise ValueError("Flux and errors have to be in equivalent units.")
+
+    sampled_error = sampled_error.to(flux.unit)
+    out_flux = rng.normal(loc=flux.value, scale=sampled_error.value) * flux.unit
+
+    if (error_func is None) != (band_name is None):
+        raise ValueError(
+            "Both `error_func` and `band_name` have to be provided to clip."
+        )
+
+    # redraw fluxes below the minimum of the error-function grid / 10
+    if error_func is not None:
+        min_flux = error_func[band_name + "_flux_grid"][0] / 10.0
+        iter_, cond_ = 0, out_flux < min_flux
+        while cond_.any():
+            if iter_ % 1000 == 0 and iter_ > 0:
+                logger.warning(
+                    f"Still {np.sum(cond_)}/{len(out_flux)} fluxes below minimum "
+                    f"after {iter_} iterations. Setting them to {min_flux}."
+                )
+                out_flux[cond_] = min_flux
+                return out_flux
+            out_flux[cond_] = (
+                rng.normal(loc=flux.value[cond_], scale=sampled_error.value[cond_])
+                * flux.unit
+            )
+            iter_ += 1
+            cond_ = out_flux < min_flux
+
+    return out_flux

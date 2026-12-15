@@ -1,10 +1,8 @@
 import argparse
-import random
 
 import matplotlib.pyplot as plt
 
 from quest_qso import LOCAL_PATH
-from quest_qso.photometry import qa_plots as qa_plots
 
 # =========================================================================== #
 # =========================================================================== #
@@ -12,7 +10,7 @@ from quest_qso.photometry import qa_plots as qa_plots
 
 
 def plot_example_spectra(
-    N_examples,
+    inds,
     spectra,
     dispersion,
     fname,
@@ -26,12 +24,10 @@ def plot_example_spectra(
     if not make_qa:
         return
 
-    inds = random.sample(list(range(spectra.shape[0])), N_examples)
-
     fig, axs = plt.subplots(
-        N_examples // 2,
+        len(inds) // 2,
         2,
-        figsize=(12, N_examples / 1.61),
+        figsize=(12, len(inds) / 1.61),
         layout="compressed",
         sharex=True,
     )
@@ -44,11 +40,13 @@ def plot_example_spectra(
     fig.supxlabel(r"Wavelength [$\AA$]")
     fig.supylabel(ylabel)
 
-    if dir is not None:
+    if dir is None:
         dir = LOCAL_PATH / "QA"
-        dir.mkdir(parents=True, exist_ok=True)
+
+    dir.mkdir(parents=True, exist_ok=True)
 
     plt.savefig(dir / fname, bbox_inches="tight")
+    plt.close()
 
 
 # =========================================================================== #
@@ -62,11 +60,12 @@ def get_bands(e):
     else:
         return e.replace("-", "_")
 
+
 # =========================================================================== #
 
 
 def merge_bands(cols):
-    e = set([get_bands(i) for i in cols])
+    e = sorted({get_bands(i) for i in cols})
 
     out = {}
     for _ in e:
@@ -75,8 +74,8 @@ def merge_bands(cols):
             out[facility] = []
         out[facility].append(band)
 
-    for k in out.keys():
-        out[k] = sorted(out[k])
+    for k, v in out.items():
+        out[k] = sorted(v)
 
     return "_".join([k + "_" + "".join(v) for k, v in out.items()])
 
@@ -130,15 +129,15 @@ def parse_config():
 
     parser.add_argument(
         "--low-z-lim",
-        type=int,
-        default=6,
+        type=float,
+        default=6.0,
         help="Lower redshift limit in generating the grid, defaults to 6",
     )
 
     parser.add_argument(
         "--high-z-lim",
-        type=int,
-        default=9,
+        type=float,
+        default=9.0,
         help="Upper redshift limit in generating the grid, defaults to 9",
     )
 
@@ -150,14 +149,14 @@ def parse_config():
     )
     parser.add_argument(
         "--faint-m1450-lim",
-        type=int,
-        default=-21,
+        type=float,
+        default=-21.0,
         help="Lower `M_1450` limit in generating the grid, defaults to -21",
     )
     parser.add_argument(
         "--bright-m1450-lim",
-        type=int,
-        default=-28,
+        type=float,
+        default=-28.0,
         help="Upper `M_1450` limit in generating the grid, defaults to -28",
     )
     parser.add_argument(
@@ -183,6 +182,18 @@ def parse_config():
         type=int,
         default=42,
         help="Random seed for reproducibility, defaults to 42",
+    )
+    parser.add_argument(
+        "--n-workers-igm",
+        type=int,
+        default=1,
+        help="Processes for the IGM transmission (one task per sightline), defaults to 1",
+    )
+    parser.add_argument(
+        "--damping-wing",
+        action="store_true",
+        help="Add the neutral-IGM damping wing to the IGM transmission "
+        "(parameters: igm_simqso_v2.DEFAULT_DAMPING_WING)",
     )
 
     args = parser.parse_args()

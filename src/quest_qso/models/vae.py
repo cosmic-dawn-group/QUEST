@@ -1,15 +1,14 @@
 #!/usr/bin/env python
-# coding: utf-8
 
 import logging
 import tarfile
 import tempfile
-from typing import Any, List, TypeVar
+from typing import Any, TypeVar
 
 import numpy as np
 import torch
-import torch.nn as nn
 from numpy.typing import NDArray
+from torch import nn
 from tqdm import tqdm
 
 from quest_qso.utils import resources, utilities
@@ -245,7 +244,7 @@ class BaseSpecVAE(nn.Module):
 
     ## ========================================================================= ##
 
-    def encode(self, input: Tensor) -> List[Tensor]:
+    def encode(self, input: Tensor) -> list[Tensor]:
         """Encode the input into the latent space representation
 
         :param input:
@@ -304,7 +303,7 @@ class BaseSpecVAE(nn.Module):
 
     ## ========================================================================= ##
 
-    def forward(self, input: Tensor, **kwargs) -> List[Tensor]:
+    def forward(self, input: Tensor, **kwargs) -> list[Tensor]:
         """Forward pass through the network
 
         :param input:
@@ -560,7 +559,7 @@ class BaseSpecVAE(nn.Module):
             # at some point I might remove this
             # flatten dictionary, this is the new outpuy
             flattened_output = {}
-            for key in output.keys():
+            for key in output:
                 if isinstance(output[key], dict):
                     for inner_key in output[key]:
                         flattened_output[f"{key}_{inner_key}"] = output[key][inner_key]
@@ -569,7 +568,7 @@ class BaseSpecVAE(nn.Module):
 
             # skip this for loop if it is not needed, wasted CPU cycles
             if self.scaling_factor is not None:
-                for key in flattened_output.keys():
+                for key in flattened_output:
                     flattened_output[key] = flattened_output[key] * self.scaling_factor
 
             return flattened_output
@@ -584,6 +583,7 @@ class BaseSpecVAE(nn.Module):
         random_mask_flag=True,
         return_stacked_input=False,
         return_flux_ivar=False,
+        rng=None,
     ):
         # model is in evaluation mode
         self.eval()
@@ -609,6 +609,7 @@ class BaseSpecVAE(nn.Module):
                     flux_autofit=flux_autofit,
                     random_mask_flag=random_mask_flag,
                     coverage_mask_flag=coverage_mask_flag,
+                    rng=rng,
                 )
 
                 mu, log_var = self.encode(stacked_input)

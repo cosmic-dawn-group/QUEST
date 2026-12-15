@@ -1,6 +1,6 @@
 [project]
 name = "quest_qso"
-version = "1.0.1.4"
+version = "1.0.2"
 description = "A machine learning model to generate quasar spectra"
 keywords = [
     "spectroscopy",
@@ -37,6 +37,8 @@ dependencies = [
     "gmm-mi>=0.8.2",
     "gdown>=5.2.0",
     "qsopop>=0.0b1",
+    "ipywidgets>=8.1.8",
+    "pyarrow>=24.0.0",
 ]
 
 

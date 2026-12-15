@@ -111,7 +111,7 @@ transitionParams = _get_line_list_data()
 ## ============================================================================= ##
 
 
-class IGMTransmissionGrid(object):
+class IGMTransmissionGrid:
     # TODO: Change documentation style
     # TODO: Fix documentation, does not reflect the current state of the function
     """
@@ -157,8 +157,8 @@ class IGMTransmissionGrid(object):
         self.z_max = kwargs.get("z_max", 10)
 
         # Generate the lines-of-sight first, to preserve random generator order
-        logger.info("Generating {} sightlines".format(self.num_sight_lines))
-        logger.info("Using random seed {}".format(self.seed))
+        logger.info(f"Generating {self.num_sight_lines} sightlines")
+        logger.info(f"Using random seed {self.seed}")
 
         # Changed: random seed is now fixed.
         # Also use generator instead of seed as per recommendation
@@ -464,8 +464,8 @@ def sum_of_voigts(wave, tau_lam, c_voigt, a, lambda_z, b, tau_min, tau_max):
     #  and complex piece of code, so we skip it.
     i1_i2 = np.empty((len(a), 2), dtype=np.int32)
     for i in range(len(a)):
-        i1 = w0_m_npix[i] if w0_m_npix[i] > 0 else 0
-        i2 = w0_p_npix[i] if w0_p_npix[i] < len_wave else len_wave
+        i1 = max(0, w0_m_npix[i])
+        i2 = min(len_wave, w0_p_npix[i])
         i1_i2[i] = i1, i2
 
     # sort the regions by size, so that the ones with the largest
@@ -490,10 +490,15 @@ def sum_of_voigts(wave, tau_lam, c_voigt, a, lambda_z, b, tau_min, tau_max):
                 # the clip is to prevent division by zero errors
                 # note: this does not seems to be sufficient to solve the issue!
                 # TODO: Investigate this more
-                u = np.clip(
-                    np.abs((wave[i1:i2] / lambda_z[i] - 1) / b_norm[i]), 1e-5, np.inf
-                )
+                # this is jitted, so might as well use Numba loops
+                u = np.abs((wave[i1:i2] / lambda_z[i] - 1) / b_norm[i])
+                for j in range(len(u)):
+                    # if u[j] < 1e-5:
+                    #     u[j] = 1e-5
+                    u[j] = max(u[j], 1e-5)
+
                 tau_lam[i1:i2] += c_voigt[i] * voigt_safe(a[i], u)
+
             # otherwise, this region has no points that need to be updated,
             #  so I try to extend the checked region
             else:
